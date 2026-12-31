@@ -532,7 +532,13 @@ def watch_folder() -> None:
             except (OSError, ValueError, RuntimeError) as exc:
                 print(f"Keeping {path.name}; intake failed: {exc}", file=sys.stderr)
 
-        if removed_any:
+        # Repair legacy queues that assigned more than one video to a day.
+        with db_connect() as db:
+            scheduled_days = [row[0][:10] for row in db.execute(
+                "SELECT scheduled_at FROM videos WHERE status!='COMPLETE' ORDER BY scheduled_at"
+            ).fetchall()]
+        has_duplicate_days = len(scheduled_days) != len(set(scheduled_days))
+        if removed_any or has_duplicate_days:
             reschedule_pending_queue()
 
         # Drop cache entries for files that were deleted or renamed.
