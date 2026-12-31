@@ -149,16 +149,7 @@ def publish_video(video: dict) -> tuple[bool, str]:
             },
             "status": {"privacyStatus": os.getenv("MEDIA_PRODUCTION_YOUTUBE_PRIVACY", "public")},
         }
-        session = _request(
-            UPLOAD_ENDPOINT + "?uploadType=resumable&part=snippet,status",
-            json.dumps(metadata).encode(),
-            {"Authorization": "Bearer " + access,
-             "Content-Type": "application/json; charset=UTF-8",
-             "X-Upload-Content-Type": "video/mp4",
-             "X-Upload-Content-Length": str(path.stat().st_size)},
-        )
-        # The resumable session URL is returned in the Location response header.
-        # Use a dedicated request below because the JSON helper intentionally parses bodies only.
+        # Start one resumable session and capture Google's Location response header.
         init_req = Request(
             UPLOAD_ENDPOINT + "?uploadType=resumable&part=snippet,status",
             data=json.dumps(metadata).encode(),
