@@ -316,8 +316,10 @@
         byId('youtubeState').textContent = state.connected ?
           ('Connected with Google account' + (state.google_email ? ' · ' + state.google_email : '') + ' · ready to publish directly to YouTube') :
           (state.configured ? 'Choose the Gmail account that owns your YouTube channel' : 'Setup required · add this app’s Google OAuth credentials to the local service');
-        byId('youtubeConnect').textContent = state.connected ? 'Reconnect YouTube' : 'Connect YouTube';
-        byId('youtubeConnect').style.display = state.configured ? 'inline-block' : 'none';
+        byId('youtubeConnect').textContent = state.connected ? 'Reconnect YouTube' :
+          (state.configured ? 'Connect YouTube' : 'Set up YouTube');
+        // Keep the action visible even before OAuth credentials are configured.
+        byId('youtubeConnect').style.display = 'inline-block';
       } catch (error) {
         byId('youtubeState').textContent = 'Local service unavailable · start the Media Production agent';
       }
