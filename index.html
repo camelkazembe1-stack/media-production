@@ -95,6 +95,13 @@
     .empty strong { display:block; color:var(--text); font-size:15px; margin-bottom:5px; }
     .footer { display:flex; justify-content:space-between; gap:15px; flex-wrap:wrap; color:var(--muted); font-size:11px; padding:14px 3px 0; }
     .loading { color:var(--muted); }
+    .storage-card { margin-top:16px; padding:18px 20px; }
+    .storage-line { display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+    .storage-line strong { font-size:15px; }
+    .storage-line span { color:var(--muted); font-size:12px; }
+    .storage-track { height:10px; margin-top:13px; border-radius:99px; overflow:hidden; background:#081322; border:1px solid var(--border); }
+    .storage-fill { height:100%; width:0; background:var(--green); transition:width .25s ease; }
+    .storage-meta { display:flex; justify-content:space-between; gap:12px; margin-top:8px; color:var(--muted); font-size:11px; }
     @media (max-width:1000px) { .stats { grid-template-columns:repeat(3,minmax(0,1fr)); } }
     @media (max-width:650px) {
       .shell { width:calc(100% - 24px); padding-top:20px; }
@@ -142,6 +149,14 @@
       </div>
     </section>
 
+    <section aria-label="Local storage bucket">
+      <div class="panel storage-card">
+        <div class="storage-line"><strong>Private local storage bucket</strong><span id="storageState">Checking local computer…</span></div>
+        <div class="storage-track"><div class="storage-fill" id="storageFill"></div></div>
+        <div class="storage-meta"><span id="storageUsed">Used: —</span><span id="storageAvailable">Available: —</span></div>
+      </div>
+    </section>
+
     <section aria-labelledby="queueTitle">
       <div class="section-heading">
         <div><h2 id="queueTitle">Video queue</h2><p>Scheduled times and individual platform delivery status</p></div>
@@ -169,7 +184,9 @@
   </main>
 
   <script>
-    const API_URL = '/api/videos';
+    // The Vercel dashboard talks to the local background agent on this same computer.
+    const API_BASE = 'http://127.0.0.1:8080';
+    const API_URL = API_BASE + '/api/videos';
     const TIME_ZONE = 'Africa/Dar_es_Salaam';
     const PLATFORM_NAMES = ['youtube', 'facebook', 'instagram', 'tiktok'];
     let videos = [];
@@ -283,11 +300,31 @@
       }
     }
 
-    byId('refreshButton').addEventListener('click', loadVideos);
+    async function loadStorage() {
+      try {
+        const response = await fetch(API_BASE + '/api/storage', { cache:'no-store' });
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        const data = await response.json();
+        const gb = value => (Number(value || 0) / 1000000000).toFixed(2) + ' GB';
+        byId('storageState').textContent = 'Local agent connected';
+        byId('storageUsed').textContent = 'Used: ' + gb(data.used_bytes);
+        byId('storageAvailable').textContent = 'Available: ' + gb(data.available_bytes) + ' of 1.00 GB';
+        byId('storageFill').style.width = Math.min(100, Number(data.usage_percent || 0)) + '%';
+      } catch (error) {
+        byId('storageState').textContent = 'Local agent unavailable';
+        byId('storageUsed').textContent = 'Start the Media Production background service on this computer.';
+        byId('storageAvailable').textContent = 'The local bucket is not reachable from this browser.';
+        byId('storageFill').style.width = '0%';
+      }
+    }
+
+    byId('refreshButton').addEventListener('click', () => { loadVideos(); loadStorage(); });
     byId('searchInput').addEventListener('input', renderRows);
     byId('statusFilter').addEventListener('change', renderRows);
     loadVideos();
+    loadStorage();
     setInterval(loadVideos, 15000);
+    setInterval(loadStorage, 15000);
   </script>
 </body>
 </html>
