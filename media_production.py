@@ -403,7 +403,7 @@ class Handler(BaseHTTPRequestHandler):
                         "<h1>Connect your YouTube channel</h1><p>" + result["message"] + "</p>"
                         "<ol><li>Sign in with the Google account that owns your YouTube channel.</li>"
                         "<li>Choose your channel in YouTube Studio if prompted.</li>"
-                        "<li>Keep the browser profile signed in; return here when finished.</li></ol>"
+                        "<li>After signing in, close the browser window so the session is saved; then return here.</li></ol>"
                         "<p>No YouTube Data API or third-party publishing service is used.</p></main>").encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
