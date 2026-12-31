@@ -38,5 +38,4 @@ YouTube Studio can change its interface, require extra verification, or restrict
 - No third-party publishing/automation service is used.
 - This is browser automation of YouTube Studio, not a special private YouTube installation.
 - Google sign-in and channel security checks remain under Google's control.
-- The existing `youtube_integration.py` OAuth/API module is retained in the repository for reference but is no longer imported by the publishing service.
 - Facebook, Instagram, and TikTok integrations are unchanged.
