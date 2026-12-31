@@ -61,6 +61,8 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
+from youtube_integration import authorization_url, complete_callback, connection_status, publish_video
+
 APP = "Media Production"
 TZ_NAME = "Africa/Dar_es_Salaam"
 PLATFORMS = ("youtube", "facebook", "instagram", "tiktok")
@@ -251,7 +253,9 @@ def queue_rows() -> list[dict]:
 
 
 def platform_publish(platform: str, video: dict) -> tuple[bool, str]:
-    """Fail-closed adapter seam. Replace with audited official API adapter."""
+    """Use official platform adapters; YouTube is implemented directly here."""
+    if platform == "youtube":
+        return publish_video(video)
     env_name = f"MEDIA_PRODUCTION_{platform.upper()}_ACCESS_TOKEN"
     if not os.getenv(env_name):
         return False, f"{env_name} is not configured; official API adapter is not installed"
@@ -390,6 +394,35 @@ class Handler(BaseHTTPRequestHandler):
         return bool(expected and supplied and __import__("hmac").compare_digest(expected, supplied))
 
     def do_GET(self) -> None:
+        if self.path == "/oauth/youtube/start":
+            try:
+                target = authorization_url()
+                self.send_response(302)
+                self.send_header("Location", target)
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+            except Exception as exc:
+                self._json(503, {"error": str(exc)})
+            return
+        if self.path.startswith("/oauth/youtube/callback"):
+            from urllib.parse import urlsplit, parse_qs
+            params = parse_qs(urlsplit(self.path).query)
+            try:
+                message = complete_callback(params)
+                body = ("<!doctype html><meta charset=utf-8><title>YouTube connection</title>"
+                        "<h2>YouTube authorization complete</h2><p>" + message +
+                        "</p><p>You can close this tab and return to Media Production.</p>").encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+            except Exception as exc:
+                self._json(400, {"error": str(exc)})
+            return
+        if self.path == "/api/youtube/status":
+            return self._json(200, connection_status())
         if self.path == "/health":
             return self._json(200, {"status": "ok", "service": APP})
         if self.path == "/api/videos":
