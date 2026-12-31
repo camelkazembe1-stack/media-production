@@ -63,7 +63,9 @@ WantedBy=default.target
 EOF
 
 # Linger keeps the per-user service running after logout and starts it at boot.
-loginctl enable-linger "$USER" 2>/dev/null || true
+if ! loginctl enable-linger "$USER" 2>/dev/null; then
+  sudo loginctl enable-linger "$USER"
+fi
 systemctl --user daemon-reload
 systemctl --user enable --now media-production.service
 
