@@ -45,8 +45,7 @@ chmod 600 "$ENV_FILE"
 cat > "$SERVICE_FILE" <<EOF
 [Unit]
 Description=Media Production private bucket and publishing agent
-After=network-online.target
-Wants=network-online.target
+After=default.target
 
 [Service]
 Type=simple
