@@ -39,6 +39,7 @@ curl -fsSL "$REPO_RAW/youtube_studio.py" -o "$APP_DIR/youtube_studio.py"
 python3 -m venv "$APP_DIR/venv"
 "$APP_DIR/venv/bin/pip" install --upgrade pip
 "$APP_DIR/venv/bin/pip" install playwright
+sudo "$APP_DIR/venv/bin/python" -m playwright install-deps chromium
 "$APP_DIR/venv/bin/python" -m playwright install chromium
 
 TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
@@ -76,6 +77,7 @@ EOF
 if ! loginctl enable-linger "$USER" 2>/dev/null; then
   sudo loginctl enable-linger "$USER"
 fi
+systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS 2>/dev/null || true
 systemctl --user daemon-reload
 systemctl --user enable --now media-production.service
 
