@@ -6,14 +6,16 @@ One-file bootstrap so the empty GitHub repository can receive its first complete
 commit. Python 3.11+, standard library only.
 
 Commands:
-  python3 media_production.py init
-  python3 media_production.py server
-  python3 media_production.py watch
+  python3 media_production.py run       (API + scheduler + local watcher)
+  python3 media_production.py storage
   python3 media_production.py list
+
+For an unattended Ubuntu installation, run install-local.sh once. It installs
+a systemd user service that starts at boot and continues after terminal closure.
 
 Server environment:
   MEDIA_PRODUCTION_TOKEN       required API token
-  MEDIA_PRODUCTION_DATA        data directory (default ./data)
+  MEDIA_PRODUCTION_DATA        data directory (default ~/.local/share/media-production)
   MEDIA_PRODUCTION_HOST        bind host (default 127.0.0.1)
   MEDIA_PRODUCTION_PORT        port (default 8080)
 
