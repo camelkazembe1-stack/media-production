@@ -317,12 +317,52 @@ def scheduler_loop() -> None:
         time.sleep(30)
 
 
+def run_service() -> None:
+    """Run intake API, scheduler and local-folder watcher under one supervisor."""
+    initialize()
+    if not os.getenv("MEDIA_PRODUCTION_TOKEN", ""):
+        raise SystemExit("MEDIA_PRODUCTION_TOKEN is missing; run install-local.sh first")
+    folder = Path(os.getenv("MEDIA_PRODUCTION_FOLDER", str(Path.home() / "Videos" / "jamal"))).expanduser()
+    folder.mkdir(parents=True, exist_ok=True)
+    host = os.getenv("MEDIA_PRODUCTION_HOST", "127.0.0.1")
+    port = int(os.getenv("MEDIA_PRODUCTION_PORT", "8080"))
+    httpd = ThreadingHTTPServer((host, port), Handler)
+    workers = [
+        threading.Thread(target=scheduler_loop, name="media-scheduler", daemon=True),
+        threading.Thread(target=watch_folder, name="media-folder-watcher", daemon=True),
+    ]
+    for worker in workers:
+        worker.start()
+    print(f"{APP} background service ready on http://{host}:{port}")
+    print(f"Private bucket: {STORAGE} (capacity {STORAGE_CAPACITY_BYTES} bytes)")
+    print(f"Watching: {folder}")
+    httpd.serve_forever()
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "MediaProduction/0.1"
+
+    def _cors(self) -> None:
+        origin = self.headers.get("Origin", "")
+        allowed = {item.strip().rstrip("/") for item in os.getenv("MEDIA_PRODUCTION_ALLOWED_ORIGINS", "").split(",") if item.strip()}
+        if origin and origin.rstrip("/") in allowed:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Accept, Content-Type, X-Agent-Token")
+            if self.headers.get("Access-Control-Request-Private-Network", "").lower() == "true":
+                self.send_header("Access-Control-Allow-Private-Network", "true")
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(204)
+        self._cors()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def _json(self, code: int, value: object) -> None:
         body = json.dumps(value, ensure_ascii=False).encode()
         self.send_response(code)
+        self._cors()
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -355,6 +395,7 @@ class Handler(BaseHTTPRequestHandler):
             (v.platforms||'')+'</td></tr>').join('')}
             load();setInterval(load,15000);</script></body></html>"""
             self.send_response(200)
+            self._cors()
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(html)))
             self.end_headers()
@@ -391,7 +432,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def watch_folder() -> None:
-    folder = Path(os.getenv("MEDIA_PRODUCTION_FOLDER", "/home/camel/Videos/jamal")).expanduser()
+    folder = Path(os.getenv("MEDIA_PRODUCTION_FOLDER", str(Path.home() / "Videos" / "jamal"))).expanduser()
+    folder.mkdir(parents=True, exist_ok=True)
     base = os.getenv("MEDIA_PRODUCTION_SERVER", "http://127.0.0.1:8080").rstrip("/")
     token = os.getenv("MEDIA_PRODUCTION_TOKEN", "")
     if not token:
@@ -446,7 +488,7 @@ def watch_folder() -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=APP)
-    parser.add_argument("command", choices=("init", "server", "watch", "list", "storage", "scheduler"))
+    parser.add_argument("command", choices=("init", "server", "watch", "list", "storage", "scheduler", "run"))
     args = parser.parse_args()
     if args.command == "init":
         initialize()
@@ -466,6 +508,8 @@ def main() -> None:
         print(json.dumps(storage_info(), indent=2, ensure_ascii=False))
     elif args.command == "scheduler":
         scheduler_loop()
+    elif args.command == "run":
+        run_service()
 
 
 if __name__ == "__main__":
