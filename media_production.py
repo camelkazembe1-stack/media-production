@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+"""
+MEDIA PRODUCTION — self-hosted automated video intake and publishing foundation.
+
+One-file bootstrap so the empty GitHub repository can receive its first complete
+commit. Python 3.11+, standard library only.
+
+Commands:
+  python3 media_production.py init
+  python3 media_production.py server
+  python3 media_production.py watch
+  python3 media_production.py list
+
+Server environment:
+  MEDIA_PRODUCTION_TOKEN       required API token
+  MEDIA_PRODUCTION_DATA        data directory (default ./data)
+  MEDIA_PRODUCTION_HOST        bind host (default 127.0.0.1)
+  MEDIA_PRODUCTION_PORT        port (default 8080)
+
+Agent environment:
+  MEDIA_PRODUCTION_SERVER      server URL (default http://127.0.0.1:8080)
+  MEDIA_PRODUCTION_TOKEN       same token as server
+  MEDIA_PRODUCTION_FOLDER      watch folder (default /home/camel/Videos/jamal)
+  MEDIA_PRODUCTION_DELETE_LOCAL  set to 1 to delete only after verified upload
+
+Important architecture constraint:
+The publishing server must run on a separate always-online machine if the Ubuntu
+intake computer is to be switched off. This software cannot run while its host
+is powered off. No Firebase, Google Cloud, hosted database, or cloud scheduler
+is required; the server uses local disk and SQLite.
+
+Social publishing:
+Platform API integrations are deliberately fail-closed placeholders. Live
+publishing requires approved official API credentials and permissions for each
+destination. No unofficial endpoint or browser automation is used. Videos are
+never marked successful merely because an API adapter is not configured.
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import mimetypes
+import os
+import re
+import shutil
+import sqlite3
+import sys
+import threading
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+from email.parser import BytesParser
+from email.policy import default
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
+
+APP = "Media Production"
+TZ_NAME = "Africa/Dar_es_Salaam"
+PLATFORMS = ("youtube", "facebook", "instagram", "tiktok")
+IGNORE_EXISTING = {
+    "isipokufaa akili yako.mp4",
+    "PXL_20261230_071009907.mp4",
+    "katka ndoa io.mp4",
+    "shida ndio mwalimu bora.mp4",
+    "maiti zinazotembea.mp4",
+    "umeamia kwenye mifuko.mp4",
+    "mtwange taraka.mp4",
+}
+DESCRIPTION = "#Funny #Viral #Misemo #Mafumbo #Cheka #Elimu"
+DATA = Path(os.getenv("MEDIA_PRODUCTION_DATA", "./data")).resolve()
+STORAGE = DATA / "videos"
+DB_PATH = DATA / "media-production.sqlite3"
+MAX_UPLOAD = 2 * 1024 * 1024 * 1024
+
+
+def now_utc() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def db_connect() -> sqlite3.Connection:
+    DATA.mkdir(parents=True, exist_ok=True)
+    STORAGE.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(DB_PATH, timeout=30)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA foreign_keys=ON")
+    return db
+
+
+def initialize() -> None:
+    with db_connect() as db:
+        db.executescript("""
+        CREATE TABLE IF NOT EXISTS videos(
+          id TEXT PRIMARY KEY, filename TEXT NOT NULL, stored_path TEXT NOT NULL,
+          sha256 TEXT NOT NULL UNIQUE, size_bytes INTEGER NOT NULL,
+          received_at TEXT NOT NULL, scheduled_at TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'READY', title TEXT NOT NULL,
+          description TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS deliveries(
+          video_id TEXT NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+          platform TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'PENDING',
+          provider_post_id TEXT, attempts INTEGER NOT NULL DEFAULT 0,
+          next_attempt_at TEXT, last_error TEXT, updated_at TEXT NOT NULL,
+          PRIMARY KEY(video_id, platform)
+        );
+        CREATE TABLE IF NOT EXISTS events(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, video_id TEXT,
+          event_type TEXT NOT NULL, detail TEXT, created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_video_queue ON videos(status, received_at);
+        CREATE INDEX IF NOT EXISTS idx_delivery_due ON deliveries(status,next_attempt_at);
+        """)
+    print(f"Database ready: {DB_PATH}")
+
+
+def next_slot(received: datetime) -> datetime:
+    """Return next configured slot in Africa/Dar_es_Salaam."""
+    local = received.astimezone(ZoneInfo(TZ_NAME))
+    candidate = local.replace(second=0, microsecond=0)
+    if local.weekday() < 5:
+        candidate = candidate.replace(hour=19, minute=0)
+    else:
+        candidate = candidate.replace(hour=7, minute=0)
+    if candidate <= local:
+        candidate += timedelta(days=1)
+    while True:
+        if candidate.weekday() < 5:
+            candidate = candidate.replace(hour=19, minute=0)
+            if candidate > local:
+                return candidate
+            candidate += timedelta(days=1)
+        else:
+            candidate = candidate.replace(hour=7, minute=0)
+            if candidate > local:
+                return candidate
+            candidate += timedelta(days=1)
+
+
+def register_video(filename: str, payload: bytes) -> dict:
+    if not payload:
+        raise ValueError("Empty upload")
+    if len(payload) > MAX_UPLOAD:
+        raise ValueError("Upload exceeds 2 GiB")
+    clean_name = Path(filename).name
+    if not clean_name or clean_name.startswith("."):
+        raise ValueError("Invalid filename")
+    digest = hashlib.sha256(payload).hexdigest()
+    received = datetime.now(timezone.utc)
+    schedule = next_slot(received)
+    video_id = str(uuid.uuid4())
+    suffix = Path(clean_name).suffix.lower()
+    target = STORAGE / f"{digest}{suffix}"
+    if not target.exists():
+        temp = STORAGE / f".{video_id}.part"
+        temp.write_bytes(payload)
+        if hashlib.sha256(temp.read_bytes()).hexdigest() != digest:
+            temp.unlink(missing_ok=True)
+            raise RuntimeError("Stored upload checksum verification failed")
+        temp.replace(target)
+    with db_connect() as db:
+        existing = db.execute("SELECT id FROM videos WHERE sha256=?", (digest,)).fetchone()
+        if existing:
+            return {"accepted": True, "duplicate": True, "video_id": existing["id"], "sha256": digest}
+        db.execute(
+            """INSERT INTO videos(id,filename,stored_path,sha256,size_bytes,received_at,
+               scheduled_at,status,title,description) VALUES(?,?,?,?,?,?,?,'READY',?,?)""",
+            (video_id, clean_name, str(target), digest, len(payload), received.isoformat(),
+             schedule.isoformat(), Path(clean_name).stem, DESCRIPTION),
+        )
+        db.executemany(
+            """INSERT INTO deliveries(video_id,platform,status,updated_at)
+               VALUES(?,?,'PENDING',?)""",
+            [(video_id, p, received.isoformat()) for p in PLATFORMS],
+        )
+        db.execute("INSERT INTO events(video_id,event_type,detail,created_at) VALUES(?,?,?,?)",
+                   (video_id, "VIDEO_REGISTERED", clean_name, received.isoformat()))
+    return {"accepted": True, "duplicate": False, "video_id": video_id,
+            "sha256": digest, "size_bytes": len(payload), "scheduled_at": schedule.isoformat()}
+
+
+def queue_rows() -> list[dict]:
+    with db_connect() as db:
+        rows = db.execute("""
+          SELECT v.*, GROUP_CONCAT(d.platform || ':' || d.status, ',') AS platforms
+          FROM videos v LEFT JOIN deliveries d ON d.video_id=v.id
+          GROUP BY v.id ORDER BY v.received_at ASC
+        """).fetchall()
+        return [dict(row) for row in rows]
+
+
+def platform_publish(platform: str, video: dict) -> tuple[bool, str]:
+    """Fail-closed adapter seam. Replace with audited official API adapter."""
+    env_name = f"MEDIA_PRODUCTION_{platform.upper()}_ACCESS_TOKEN"
+    if not os.getenv(env_name):
+        return False, f"{env_name} is not configured; official API adapter is not installed"
+    return False, f"{platform} adapter is not implemented; no post was attempted"
+
+
+def record_delivery(video_id: str, platform: str, success: bool, detail: str) -> None:
+    with db_connect() as db:
+        row = db.execute("SELECT attempts FROM deliveries WHERE video_id=? AND platform=?",
+                         (video_id, platform)).fetchone()
+        if not row:
+            return
+        attempts = row["attempts"] + 1
+        status = "SUCCEEDED" if success else "RETRY_WAIT"
+        retry_at = None if success else (datetime.now(timezone.utc) + timedelta(minutes=min(60, 2 ** min(attempts, 6)))).isoformat()
+        db.execute("""UPDATE deliveries SET status=?,attempts=?,next_attempt_at=?,
+                   last_error=?,updated_at=? WHERE video_id=? AND platform=?""",
+                   (status, attempts, retry_at, None if success else detail, now_utc(), video_id, platform))
+        db.execute("INSERT INTO events(video_id,event_type,detail,created_at) VALUES(?,?,?,?)",
+                   (video_id, f"{platform.upper()}_{status}", detail, now_utc()))
+
+
+def process_due() -> None:
+    """YouTube gate, then parallel remaining targets. Safe placeholders never fake success."""
+    now = datetime.now(timezone.utc)
+    with db_connect() as db:
+        videos = db.execute(
+            "SELECT * FROM videos WHERE status!='COMPLETE' ORDER BY received_at ASC"
+        ).fetchall()
+    for row in videos:
+        video = dict(row)
+        if datetime.fromisoformat(video["scheduled_at"]) > now:
+            continue
+        with db_connect() as db:
+            states = {r["platform"]: r["status"] for r in db.execute(
+                "SELECT platform,status FROM deliveries WHERE video_id=?", (video["id"],))}
+        if states.get("youtube") != "SUCCEEDED":
+            if states.get("youtube") == "RETRY_WAIT":
+                with db_connect() as db:
+                    retry = db.execute("SELECT next_attempt_at FROM deliveries WHERE video_id=? AND platform='youtube'",
+                                       (video["id"],)).fetchone()
+                if retry and retry["next_attempt_at"] and datetime.fromisoformat(retry["next_attempt_at"]) > now:
+                    continue
+            with db_connect() as db:
+                db.execute("UPDATE videos SET status='PUBLISHING' WHERE id=?", (video["id"],))
+                db.execute("UPDATE deliveries SET status='IN_PROGRESS',updated_at=? WHERE video_id=? AND platform='youtube'",
+                           (now_utc(), video["id"]))
+            ok, detail = platform_publish("youtube", video)
+            record_delivery(video["id"], "youtube", ok, detail)
+            if not ok:
+                continue
+        # YouTube success is a hard gate before these three are started.
+        pending = [p for p in ("facebook", "instagram", "tiktok") if states.get(p) != "SUCCEEDED"]
+        def attempt(platform: str) -> tuple[str, bool, str]:
+            ok, detail = platform_publish(platform, video)
+            return platform, ok, detail
+        if pending:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                for platform, ok, detail in pool.map(attempt, pending):
+                    record_delivery(video["id"], platform, ok, detail)
+        with db_connect() as db:
+            statuses = [r["status"] for r in db.execute(
+                "SELECT status FROM deliveries WHERE video_id=?", (video["id"],))]
+            if len(statuses) == 4 and all(s == "SUCCEEDED" for s in statuses):
+                db.execute("UPDATE videos SET status='COMPLETE' WHERE id=?", (video["id"],))
+                Path(video["stored_path"]).unlink(missing_ok=True)
+            else:
+                db.execute("UPDATE videos SET status='RETRY_PENDING' WHERE id=?", (video["id"],))
+
+
+def scheduler_loop() -> None:
+    initialize()
+    print(f"Scheduler running; timezone={TZ_NAME}; database={DB_PATH}")
+    while True:
+        try:
+            process_due()
+        except Exception as exc:
+            print(f"Scheduler error: {exc}", file=sys.stderr)
+        time.sleep(30)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "MediaProduction/0.1"
+
+    def _json(self, code: int, value: object) -> None:
+        body = json.dumps(value, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _authorized(self) -> bool:
+        expected = os.getenv("MEDIA_PRODUCTION_TOKEN", "")
+        supplied = self.headers.get("X-Agent-Token", "")
+        return bool(expected and supplied and __import__("hmac").compare_digest(expected, supplied))
+
+    def do_GET(self) -> None:
+        if self.path == "/health":
+            return self._json(200, {"status": "ok", "service": APP})
+        if self.path == "/api/videos":
+            return self._json(200, queue_rows())
+        if self.path == "/":
+            html = b"""<!doctype html><html><head><meta charset=utf-8><title>Media Production</title>
+            <style>body{font:16px system-ui;max-width:1100px;margin:40px auto;padding:0 20px}
+            table{border-collapse:collapse;width:100%}td,th{padding:10px;border-bottom:1px solid #ddd;text-align:left}
+            code{background:#eee;padding:3px}</style></head><body><h1>Media Production</h1>
+            <p>Self-hosted publishing queue. API status: <code>/health</code></p>
+            <p>Queue refreshes every 15 seconds. Platform adapters must be configured before live publishing.</p>
+            <table><thead><tr><th>Video</th><th>Scheduled (UTC)</th><th>Status</th><th>Platforms</th></tr></thead>
+            <tbody id=rows></tbody></table><script>
+            async function load(){let r=await fetch('/api/videos');let a=await r.json();
+            document.getElementById('rows').innerHTML=a.map(v=>'<tr><td>'+v.filename+
+            '</td><td>'+v.scheduled_at+'</td><td>'+v.status+'</td><td>'+
+            (v.platforms||'')+'</td></tr>').join('')}
+            load();setInterval(load,15000);</script></body></html>"""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+            return
+        self._json(404, {"error": "not found"})
+
+    def do_POST(self) -> None:
+        if self.path != "/api/intake":
+            return self._json(404, {"error": "not found"})
+        if not self._authorized():
+            return self._json(401, {"error": "invalid or missing X-Agent-Token"})
+        length = int(self.headers.get("Content-Length", "0"))
+        if length <= 0 or length > MAX_UPLOAD + 1024 * 1024:
+            return self._json(413, {"error": "invalid upload size"})
+        content_type = self.headers.get("Content-Type", "")
+        if "multipart/form-data" not in content_type:
+            return self._json(415, {"error": "expected multipart/form-data"})
+        raw = (f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n").encode() + self.rfile.read(length)
+        message = BytesParser(policy=default).parsebytes(raw)
+        for part in message.iter_parts():
+            if part.get_param("name", header="content-disposition") == "file":
+                filename = part.get_filename() or "video.mp4"
+                try:
+                    return self._json(201, register_video(filename, part.get_payload(decode=True) or b""))
+                except ValueError as exc:
+                    return self._json(400, {"error": str(exc)})
+                except Exception as exc:
+                    return self._json(500, {"error": str(exc)})
+        self._json(400, {"error": "multipart field 'file' is required"})
+
+    def log_message(self, fmt: str, *args: object) -> None:
+        print("%s - %s" % (self.address_string(), fmt % args))
+
+
+def watch_folder() -> None:
+    folder = Path(os.getenv("MEDIA_PRODUCTION_FOLDER", "/home/camel/Videos/jamal")).expanduser()
+    base = os.getenv("MEDIA_PRODUCTION_SERVER", "http://127.0.0.1:8080").rstrip("/")
+    token = os.getenv("MEDIA_PRODUCTION_TOKEN", "")
+    if not token:
+        raise SystemExit("Set MEDIA_PRODUCTION_TOKEN for both the server and agent")
+    if not folder.is_dir():
+        raise SystemExit(f"Folder does not exist: {folder}")
+    state_dir = Path.home() / ".local/state/media-production"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    state_file = state_dir / "seen.json"
+    if state_file.exists():
+        seen = set(json.loads(state_file.read_text()))
+    else:
+        # Baseline current directory contents: never enqueue old files on first run.
+        seen = {p.name for p in folder.iterdir() if p.is_file()}
+        state_file.write_text(json.dumps(sorted(seen), indent=2))
+    ignored = set(IGNORE_EXISTING)
+    print(f"Watching {folder}; baseline existing files ignored.")
+    while True:
+        for path in sorted(folder.iterdir()):
+            if not path.is_file() or path.suffix.lower() not in {".mp4", ".mov", ".m4v", ".webm", ".avi"}:
+                continue
+            if path.name in ignored or path.name in seen:
+                continue
+            try:
+                first = path.stat().st_size
+                time.sleep(5)
+                second = path.stat().st_size
+                if first == 0 or first != second:
+                    continue
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                boundary = "----MediaProduction" + uuid.uuid4().hex
+                payload = path.read_bytes()
+                body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{path.name}\"\r\n"
+                        f"Content-Type: {mimetypes.guess_type(path.name)[0] or 'application/octet-stream'}\r\n\r\n").encode()
+                body += payload + f"\r\n--{boundary}--\r\n".encode()
+                req = Request(base + "/api/intake", data=body, method="POST",
+                              headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
+                                       "X-Agent-Token": token})
+                with urlopen(req, timeout=600) as response:
+                    receipt = json.loads(response.read())
+                if not receipt.get("accepted") or receipt.get("sha256") != digest:
+                    raise RuntimeError("Server upload receipt checksum did not match")
+                seen.add(path.name)
+                state_file.write_text(json.dumps(sorted(seen), indent=2))
+                if os.getenv("MEDIA_PRODUCTION_DELETE_LOCAL") == "1":
+                    path.unlink()
+                print(f"Uploaded and verified {path.name}: {receipt}")
+            except (HTTPError, URLError, OSError, RuntimeError, ValueError) as exc:
+                print(f"Keeping {path.name}; intake failed: {exc}", file=sys.stderr)
+        time.sleep(5)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=APP)
+    parser.add_argument("command", choices=("init", "server", "watch", "list", "scheduler"))
+    args = parser.parse_args()
+    if args.command == "init":
+        initialize()
+    elif args.command == "server":
+        initialize()
+        host = os.getenv("MEDIA_PRODUCTION_HOST", "127.0.0.1")
+        port = int(os.getenv("MEDIA_PRODUCTION_PORT", "8080"))
+        print(f"Serving on http://{host}:{port}; set a strong MEDIA_PRODUCTION_TOKEN")
+        ThreadingHTTPServer((host, port), Handler).serve_forever()
+    elif args.command == "watch":
+        watch_folder()
+    elif args.command == "list":
+        initialize()
+        print(json.dumps(queue_rows(), indent=2, ensure_ascii=False))
+    elif args.command == "scheduler":
+        scheduler_loop()
+
+
+if __name__ == "__main__":
+    main()
