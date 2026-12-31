@@ -26,10 +26,20 @@ fi
 command -v python3 >/dev/null || { echo "Python 3 is required." >&2; exit 1; }
 command -v curl >/dev/null || { echo "curl is required." >&2; exit 1; }
 command -v systemctl >/dev/null || { echo "systemd is required on this Ubuntu computer." >&2; exit 1; }
+command -v apt-get >/dev/null || { echo "This installer currently supports Ubuntu/Debian." >&2; exit 1; }
+
+if ! python3 -m venv --help >/dev/null 2>&1; then
+  sudo apt-get update
+  sudo apt-get install -y python3-venv
+fi
 
 mkdir -p "$APP_DIR" "$CONFIG_DIR" "$STATE_DIR" "$SERVICE_DIR" "$WATCH_DIR"
 curl -fsSL "$REPO_RAW/media_production.py" -o "$APP_DIR/media_production.py"
-curl -fsSL "$REPO_RAW/youtube_integration.py" -o "$APP_DIR/youtube_integration.py"
+curl -fsSL "$REPO_RAW/youtube_studio.py" -o "$APP_DIR/youtube_studio.py"
+python3 -m venv "$APP_DIR/venv"
+"$APP_DIR/venv/bin/pip" install --upgrade pip
+"$APP_DIR/venv/bin/pip" install playwright
+"$APP_DIR/venv/bin/python" -m playwright install chromium
 
 TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 cat > "$ENV_FILE" <<EOF
@@ -52,7 +62,7 @@ After=default.target
 Type=simple
 EnvironmentFile=$ENV_FILE
 WorkingDirectory=$APP_DIR
-ExecStart=/usr/bin/python3 $APP_DIR/media_production.py run
+ExecStart=$APP_DIR/venv/bin/python $APP_DIR/media_production.py run
 Restart=always
 RestartSec=5
 NoNewPrivileges=true
@@ -75,5 +85,6 @@ echo "Private bucket: $HOME/.local/share/media-production/bucket"
 echo "Capacity: exactly 1,000,000,000 bytes (1 GB)"
 echo "Local API: http://127.0.0.1:8080"
 echo "Watched folder: $WATCH_DIR"
+echo "YouTube Studio browser automation is installed (no YouTube Data API)."
 echo "The service is configured to restart after crashes and start after reboot."
 echo "Keep this computer powered on and connected to the internet."
