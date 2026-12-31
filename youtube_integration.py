@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
 import os
 import secrets
@@ -91,7 +92,8 @@ def complete_callback(params: dict) -> str:
     if not token.get("refresh_token") and TOKEN_FILE.exists():
         old = json.loads(TOKEN_FILE.read_text())
         token["refresh_token"] = old.get("refresh_token")
-    OAUTH_DIR.mkdir(parents=True, exist_ok=True)
+    OAUTH_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    OAUTH_DIR.chmod(0o700)
     TOKEN_FILE.write_text(json.dumps(token))
     TOKEN_FILE.chmod(0o600)
     return "Your YouTube channel is now authorized with Media Production."
@@ -163,14 +165,27 @@ def publish_video(video: dict) -> tuple[bool, str]:
             session_url = response.headers.get("Location")
         if not session_url:
             raise RuntimeError("Google did not return a resumable upload URL.")
-        with path.open("rb") as source:
-            upload_req = Request(session_url, data=source.read(), headers={
-                "Authorization": "Bearer " + access,
-                "Content-Type": "video/mp4",
-                "Content-Length": str(path.stat().st_size),
-            }, method="PUT")
-            with urlopen(upload_req, timeout=900) as response:
-                result = json.loads(response.read().decode("utf-8"))
+        parsed = urlparse(session_url)
+        connection = http.client.HTTPSConnection(parsed.hostname, parsed.port or 443, timeout=900)
+        try:
+            connection.putrequest("PUT", parsed.path + (("?" + parsed.query) if parsed.query else ""))
+            connection.putheader("Authorization", "Bearer " + access)
+            connection.putheader("Content-Type", "video/mp4")
+            connection.putheader("Content-Length", str(path.stat().st_size))
+            connection.endheaders()
+            with path.open("rb") as source:
+                while True:
+                    chunk = source.read(8 * 1024 * 1024)
+                    if not chunk:
+                        break
+                    connection.send(chunk)
+            response = connection.getresponse()
+            raw_result = response.read()
+            if response.status < 200 or response.status >= 300:
+                raise RuntimeError(f"YouTube upload returned HTTP {response.status}: {raw_result.decode('utf-8', 'replace')[:1200]}")
+            result = json.loads(raw_result.decode("utf-8"))
+        finally:
+            connection.close()
         video_id = result.get("id")
         if not video_id:
             raise RuntimeError("YouTube upload response did not include a video ID.")
