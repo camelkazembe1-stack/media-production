@@ -80,7 +80,7 @@ DATA = Path(os.getenv(
 )).expanduser().resolve()
 STORAGE = DATA / "bucket"
 DB_PATH = DATA / "media-production.sqlite3"
-STORAGE_CAPACITY_BYTES = 1024 * 1024 * 1024  # exactly 1 GiB
+STORAGE_CAPACITY_BYTES = 1_000_000_000  # exactly 1 GB (decimal)
 MAX_UPLOAD = STORAGE_CAPACITY_BYTES
 
 
@@ -176,7 +176,7 @@ def register_video(filename: str, payload: bytes) -> dict:
     if not payload:
         raise ValueError("Empty upload")
     if len(payload) > STORAGE_CAPACITY_BYTES:
-        raise ValueError("Video exceeds the bucket's 1 GiB capacity")
+        raise ValueError("Video exceeds the bucket's 1 GB capacity")
     clean_name = Path(filename).name
     if not clean_name or clean_name.startswith("."):
         raise ValueError("Invalid filename")
