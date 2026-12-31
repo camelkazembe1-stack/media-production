@@ -119,30 +119,49 @@ def initialize() -> None:
 
 
 def next_slot(received: datetime) -> datetime:
-    """Allocate one unique FIFO slot; first run begins 1 Jan 2027 at 01:00 local."""
+    """Allocate at most one video per local calendar day."""
     tz = ZoneInfo(TZ_NAME)
     local = received.astimezone(tz)
     first_slot = datetime(2027, 1, 1, 1, 0, tzinfo=tz)
     with db_connect() as db:
-        latest = db.execute("SELECT MAX(scheduled_at) FROM videos").fetchone()[0]
-    if latest:
-        cursor = max(local, datetime.fromisoformat(latest).astimezone(tz))
-    elif local < first_slot:
+        latest = db.execute(
+            "SELECT MAX(scheduled_at) FROM videos WHERE status!='COMPLETE'"
+        ).fetchone()[0]
+    if not latest and local < first_slot:
         return first_slot
-    else:
-        cursor = local
-
-    # Subsequent videos use the established weekly timetable, one video per slot.
-    day = cursor.date()
+    cursor = max(local, datetime.fromisoformat(latest).astimezone(tz)) if latest else local
+    day = cursor.date() + timedelta(days=1)
     while True:
-        day += timedelta(days=1) if cursor.hour >= (19 if cursor.weekday() < 5 else 7) else timedelta(0)
-        if day.weekday() < 5:
-            candidate = datetime(day.year, day.month, day.day, 19, 0, tzinfo=tz)
-        else:
-            candidate = datetime(day.year, day.month, day.day, 7, 0, tzinfo=tz)
+        hour = 19 if day.weekday() < 5 else 7
+        candidate = datetime(day.year, day.month, day.day, hour, 0, tzinfo=tz)
         if candidate > cursor:
             return candidate
         day += timedelta(days=1)
+
+
+def reschedule_pending_queue() -> None:
+    """Rebuild pending slots FIFO, never assigning two videos to one local day."""
+    tz = ZoneInfo(TZ_NAME)
+    now = datetime.now(tz)
+    first_slot = datetime(2027, 1, 1, 1, 0, tzinfo=tz)
+    with db_connect() as db:
+        rows = db.execute(
+            "SELECT id FROM videos WHERE status!='COMPLETE' ORDER BY received_at ASC,id ASC"
+        ).fetchall()
+        if not rows:
+            return
+        if now < first_slot:
+            slot = first_slot
+        else:
+            day = now.date() + timedelta(days=1)
+            hour = 19 if day.weekday() < 5 else 7
+            slot = datetime(day.year, day.month, day.day, hour, 0, tzinfo=tz)
+        for row in rows:
+            db.execute("UPDATE videos SET scheduled_at=? WHERE id=?",
+                       (slot.isoformat(), row["id"]))
+            day = slot.date() + timedelta(days=1)
+            hour = 19 if day.weekday() < 5 else 7
+            slot = datetime(day.year, day.month, day.day, hour, 0, tzinfo=tz)
 
 
 def bucket_used_bytes() -> int:
@@ -429,50 +448,104 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def watch_folder() -> None:
+    """Keep the private bucket and queue synchronized with the watched folder."""
     folder = Path(os.getenv("MEDIA_PRODUCTION_FOLDER", str(Path.home() / "Videos" / "jamal"))).expanduser()
     folder.mkdir(parents=True, exist_ok=True)
-    state_dir = Path.home() / ".local/state/media-production"
-    state_dir.mkdir(parents=True, exist_ok=True)
-    state_file = state_dir / "seen.json"
-    seen = set(json.loads(state_file.read_text())) if state_file.exists() else set()
     supported = {".mp4", ".mov", ".m4v", ".webm", ".avi"}
+    # Cache hashes by path + stat signature to avoid rereading large videos every poll.
+    fingerprints: dict[str, tuple[int, int, str]] = {}
 
-    def ingest(path: Path) -> None:
-        if not path.is_file() or path.suffix.lower() not in supported:
-            return
-        first = path.stat().st_size
-        if first <= 0:
-            return
-        time.sleep(5)
-        if not path.exists() or path.stat().st_size != first:
-            return
-        payload = path.read_bytes()
-        digest = hashlib.sha256(payload).hexdigest()
-        with db_connect() as db:
-            already_registered = db.execute("SELECT id FROM videos WHERE sha256=?", (digest,)).fetchone()
-        if not already_registered:
-            receipt = register_video(path.name, payload)
-            print(f"Queued {path.name}: {receipt.get('scheduled_at')}")
-        seen.add(path.name)
-        state_file.write_text(json.dumps(sorted(seen), indent=2))
-
-    print(f"Watching {folder}; importing every existing video and monitoring new arrivals.")
-    # Import the entire current folder on every service start. SHA256 prevents duplicates.
-    for path in sorted((p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in supported),
-                       key=lambda p: (p.stat().st_mtime, p.name)):
-        try:
-            ingest(path)
-        except (OSError, ValueError, RuntimeError) as exc:
-            print(f"Keeping {path.name}; intake failed: {exc}", file=sys.stderr)
-
-    while True:
-        for path in sorted(folder.iterdir()):
-            if not path.is_file() or path.suffix.lower() not in supported or path.name in seen:
+    def sync_once() -> None:
+        current: dict[str, tuple[Path, int, int, str]] = {}
+        for path in sorted(folder.iterdir(), key=lambda p: p.name.lower()):
+            if not path.is_file() or path.suffix.lower() not in supported:
                 continue
             try:
-                ingest(path)
+                stat = path.stat()
+                if stat.st_size <= 0:
+                    continue
+                key = str(path)
+                signature = (stat.st_size, stat.st_mtime_ns)
+                cached = fingerprints.get(key)
+                if cached and cached[:2] == signature:
+                    digest = cached[2]
+                else:
+                    # Wait until a new or modified file has stopped changing.
+                    time.sleep(5)
+                    stat = path.stat()
+                    if (stat.st_size, stat.st_mtime_ns) != signature:
+                        continue
+                    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                    fingerprints[key] = (stat.st_size, stat.st_mtime_ns, digest)
+                current[key] = (path, stat.st_size, stat.st_mtime_ns, digest)
+            except (FileNotFoundError, PermissionError, OSError):
+                continue
+
+        # Match by content hash, not filename: this detects renames without
+        # creating a second queue item or changing the stable video ID.
+        with db_connect() as db:
+            registered = [dict(row) for row in db.execute("SELECT * FROM videos").fetchall()]
+        by_digest = {item[3]: item for item in current.values()}
+        present_digests = set(by_digest)
+        removed_any = False
+
+        for video in registered:
+            digest = video["sha256"]
+            match = by_digest.get(digest)
+            if match:
+                new_name = match[0].name
+                if new_name != video["filename"]:
+                    with db_connect() as db:
+                        db.execute(
+                            "UPDATE videos SET filename=?,title=? WHERE id=?",
+                            (new_name, Path(new_name).stem, video["id"])
+                        )
+                        db.execute(
+                            "INSERT INTO events(video_id,event_type,detail,created_at) VALUES(?,?,?,?)",
+                            (video["id"], "VIDEO_RENAMED", new_name, now_utc())
+                        )
+                    print(f"Renamed queue item: {video['filename']} -> {new_name}")
+                continue
+
+            # The original file no longer exists in the watched folder.
+            # Remove its bucket object and queue row (deliveries cascade).
+            with db_connect() as db:
+                db.execute("DELETE FROM videos WHERE id=?", (video["id"],))
+                still_used = db.execute(
+                    "SELECT 1 FROM videos WHERE stored_path=? LIMIT 1",
+                    (video["stored_path"],)
+                ).fetchone()
+            if not still_used:
+                Path(video["stored_path"]).unlink(missing_ok=True)
+            removed_any = True
+            print(f"Removed missing local video from bucket and queue: {video['filename']}")
+
+        # Re-import genuinely new files after deletions have been reconciled.
+        known = {video["sha256"] for video in registered if video["sha256"] in present_digests}
+        for key, (path, _size, _mtime, digest) in current.items():
+            if digest in known:
+                continue
+            try:
+                receipt = register_video(path.name, path.read_bytes())
+                known.add(digest)
+                print(f"Queued local video: {path.name} ({receipt.get('scheduled_at')})")
             except (OSError, ValueError, RuntimeError) as exc:
                 print(f"Keeping {path.name}; intake failed: {exc}", file=sys.stderr)
+
+        if removed_any:
+            reschedule_pending_queue()
+
+        # Drop cache entries for files that were deleted or renamed.
+        for key in list(fingerprints):
+            if key not in current:
+                fingerprints.pop(key, None)
+
+    print(f"Watching {folder}; local folder is the source of truth for bucket and queue.")
+    while True:
+        try:
+            sync_once()
+        except Exception as exc:
+            print(f"Folder synchronization error: {exc}", file=sys.stderr)
         time.sleep(5)
 
 
