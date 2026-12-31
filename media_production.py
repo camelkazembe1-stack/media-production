@@ -64,15 +64,6 @@ from zoneinfo import ZoneInfo
 APP = "Media Production"
 TZ_NAME = "Africa/Dar_es_Salaam"
 PLATFORMS = ("youtube", "facebook", "instagram", "tiktok")
-IGNORE_EXISTING = {
-    "isipokufaa akili yako.mp4",
-    "PXL_20261230_071009907.mp4",
-    "katka ndoa io.mp4",
-    "shida ndio mwalimu bora.mp4",
-    "maiti zinazotembea.mp4",
-    "umeamia kwenye mifuko.mp4",
-    "mtwange taraka.mp4",
-}
 DESCRIPTION = "#Funny #Viral #Misemo #Mafumbo #Cheka #Elimu"
 # Private application-managed bucket. The default path is hidden from ordinary
 # media folders; set MEDIA_PRODUCTION_DATA to move it to another disk.
@@ -128,26 +119,30 @@ def initialize() -> None:
 
 
 def next_slot(received: datetime) -> datetime:
-    """Return next configured slot in Africa/Dar_es_Salaam."""
-    local = received.astimezone(ZoneInfo(TZ_NAME))
-    candidate = local.replace(second=0, microsecond=0)
-    if local.weekday() < 5:
-        candidate = candidate.replace(hour=19, minute=0)
+    """Allocate one unique FIFO slot; first run begins 1 Jan 2027 at 01:00 local."""
+    tz = ZoneInfo(TZ_NAME)
+    local = received.astimezone(tz)
+    first_slot = datetime(2027, 1, 1, 1, 0, tzinfo=tz)
+    with db_connect() as db:
+        latest = db.execute("SELECT MAX(scheduled_at) FROM videos").fetchone()[0]
+    if latest:
+        cursor = max(local, datetime.fromisoformat(latest).astimezone(tz))
+    elif local < first_slot:
+        return first_slot
     else:
-        candidate = candidate.replace(hour=7, minute=0)
-    if candidate <= local:
-        candidate += timedelta(days=1)
+        cursor = local
+
+    # Subsequent videos use the established weekly timetable, one video per slot.
+    day = cursor.date()
     while True:
-        if candidate.weekday() < 5:
-            candidate = candidate.replace(hour=19, minute=0)
-            if candidate > local:
-                return candidate
-            candidate += timedelta(days=1)
+        day += timedelta(days=1) if cursor.hour >= (19 if cursor.weekday() < 5 else 7) else timedelta(0)
+        if day.weekday() < 5:
+            candidate = datetime(day.year, day.month, day.day, 19, 0, tzinfo=tz)
         else:
-            candidate = candidate.replace(hour=7, minute=0)
-            if candidate > local:
-                return candidate
-            candidate += timedelta(days=1)
+            candidate = datetime(day.year, day.month, day.day, 7, 0, tzinfo=tz)
+        if candidate > cursor:
+            return candidate
+        day += timedelta(days=1)
 
 
 def bucket_used_bytes() -> int:
@@ -436,54 +431,47 @@ class Handler(BaseHTTPRequestHandler):
 def watch_folder() -> None:
     folder = Path(os.getenv("MEDIA_PRODUCTION_FOLDER", str(Path.home() / "Videos" / "jamal"))).expanduser()
     folder.mkdir(parents=True, exist_ok=True)
-    base = os.getenv("MEDIA_PRODUCTION_SERVER", "http://127.0.0.1:8080").rstrip("/")
-    token = os.getenv("MEDIA_PRODUCTION_TOKEN", "")
-    if not token:
-        raise SystemExit("Set MEDIA_PRODUCTION_TOKEN for both the server and agent")
-    if not folder.is_dir():
-        raise SystemExit(f"Folder does not exist: {folder}")
     state_dir = Path.home() / ".local/state/media-production"
     state_dir.mkdir(parents=True, exist_ok=True)
     state_file = state_dir / "seen.json"
-    if state_file.exists():
-        seen = set(json.loads(state_file.read_text()))
-    else:
-        # Baseline current directory contents: never enqueue old files on first run.
-        seen = {p.name for p in folder.iterdir() if p.is_file()}
+    seen = set(json.loads(state_file.read_text())) if state_file.exists() else set()
+    supported = {".mp4", ".mov", ".m4v", ".webm", ".avi"}
+
+    def ingest(path: Path) -> None:
+        if not path.is_file() or path.suffix.lower() not in supported:
+            return
+        first = path.stat().st_size
+        if first <= 0:
+            return
+        time.sleep(5)
+        if not path.exists() or path.stat().st_size != first:
+            return
+        payload = path.read_bytes()
+        digest = hashlib.sha256(payload).hexdigest()
+        with db_connect() as db:
+            already_registered = db.execute("SELECT id FROM videos WHERE sha256=?", (digest,)).fetchone()
+        if not already_registered:
+            receipt = register_video(path.name, payload)
+            print(f"Queued {path.name}: {receipt.get('scheduled_at')}")
+        seen.add(path.name)
         state_file.write_text(json.dumps(sorted(seen), indent=2))
-    ignored = set(IGNORE_EXISTING)
-    print(f"Watching {folder}; baseline existing files ignored.")
+
+    print(f"Watching {folder}; importing every existing video and monitoring new arrivals.")
+    # Import the entire current folder on every service start. SHA256 prevents duplicates.
+    for path in sorted((p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in supported),
+                       key=lambda p: (p.stat().st_mtime, p.name)):
+        try:
+            ingest(path)
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"Keeping {path.name}; intake failed: {exc}", file=sys.stderr)
+
     while True:
         for path in sorted(folder.iterdir()):
-            if not path.is_file() or path.suffix.lower() not in {".mp4", ".mov", ".m4v", ".webm", ".avi"}:
-                continue
-            if path.name in ignored or path.name in seen:
+            if not path.is_file() or path.suffix.lower() not in supported or path.name in seen:
                 continue
             try:
-                first = path.stat().st_size
-                time.sleep(5)
-                second = path.stat().st_size
-                if first == 0 or first != second:
-                    continue
-                digest = hashlib.sha256(path.read_bytes()).hexdigest()
-                boundary = "----MediaProduction" + uuid.uuid4().hex
-                payload = path.read_bytes()
-                body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{path.name}\"\r\n"
-                        f"Content-Type: {mimetypes.guess_type(path.name)[0] or 'application/octet-stream'}\r\n\r\n").encode()
-                body += payload + f"\r\n--{boundary}--\r\n".encode()
-                req = Request(base + "/api/intake", data=body, method="POST",
-                              headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
-                                       "X-Agent-Token": token})
-                with urlopen(req, timeout=600) as response:
-                    receipt = json.loads(response.read())
-                if not receipt.get("accepted") or receipt.get("sha256") != digest:
-                    raise RuntimeError("Server upload receipt checksum did not match")
-                seen.add(path.name)
-                state_file.write_text(json.dumps(sorted(seen), indent=2))
-                if os.getenv("MEDIA_PRODUCTION_DELETE_LOCAL") == "1":
-                    path.unlink()
-                print(f"Uploaded and verified {path.name}: {receipt}")
-            except (HTTPError, URLError, OSError, RuntimeError, ValueError) as exc:
+                ingest(path)
+            except (OSError, ValueError, RuntimeError) as exc:
                 print(f"Keeping {path.name}; intake failed: {exc}", file=sys.stderr)
         time.sleep(5)
 
