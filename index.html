@@ -174,8 +174,8 @@
       <div class="panel">
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Video</th><th>Scheduled time</th><th>Queue status</th><th>YouTube</th><th>Facebook</th><th>Instagram</th><th>TikTok</th></tr></thead>
-            <tbody id="videoRows"><tr><td colspan="7" class="empty loading">Loading videos from server…</td></tr></tbody>
+            <thead><tr><th>Video</th><th>Video ID</th><th>Scheduled time</th><th>Queue status</th><th>YouTube</th><th>Facebook</th><th>Instagram</th><th>TikTok</th></tr></thead>
+            <tbody id="videoRows"><tr><td colspan="8" class="empty loading">Loading videos from server…</td></tr></tbody>
           </table>
         </div>
       </div>
@@ -267,8 +267,8 @@
       } else {
         tbody.innerHTML = filtered.map(video => {
           const states = parsePlatformStates(video.platforms);
-          return '<tr><td><div class="filename">' + escapeHTML(video.filename) +
-            '</div><div class="subline">' + escapeHTML(video.id || '') + '</div></td>' +
+          return '<tr><td><div class="filename">' + escapeHTML(video.filename) + '</div></td>' +
+            '<td><code>' + escapeHTML(video.id || '') + '</code></td>' +
             '<td>' + escapeHTML(formatDate(video.scheduled_at)) + '</td>' +
             '<td>' + badgeFor(video) + '</td>' +
             PLATFORM_NAMES.map(platform => '<td>' + platformBadge(states[platform]) + '</td>').join('') +
