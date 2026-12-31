@@ -16,5 +16,7 @@ jobs:
           python-version: "3.11"
       - name: Compile Python application
         run: python -m py_compile media_production.py
-      - name: Check installer syntax
-        run: bash -n install-local.sh
+      - name: Check shell script syntax
+        run: |
+          bash -n install-local.sh
+          bash -n configure-youtube.sh
