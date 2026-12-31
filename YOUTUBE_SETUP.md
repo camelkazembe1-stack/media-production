@@ -1,40 +1,42 @@
-# Connect YouTube to Media Production
+# Connect YouTube Studio to Media Production
 
-This connects the local Media Production service directly to Google's official YouTube Data API. No third-party automation platform is used.
+Media Production uses its own local browser automation to operate YouTube Studio. This connection does **not** use the YouTube Data API, Google OAuth client credentials, or a third-party publishing platform.
 
-## 1. Create the Google API credentials
+## Install the local browser
 
-1. Open the Google Cloud Console: https://console.cloud.google.com/
-2. Create or select a project for Media Production.
-3. Enable **YouTube Data API v3** in APIs & Services → Library.
-4. Configure the OAuth consent screen. If the app is in Testing, add the Google account that owns the YouTube channel as a test user.
-5. Create an OAuth client ID. Choose **Web application** and add this exact authorized redirect URI:
-
-   `http://127.0.0.1:8080/oauth/youtube/callback`
-
-6. Copy the client ID and client secret. Do not put either value in GitHub, Vercel, or this chat.
-
-Google may require OAuth verification before an app can be used by users outside its test-user list. This setup is intended for the channel owner's own authorization.
-
-## 2. Add credentials to the local service
-
-On the Ubuntu computer where Media Production is installed, run:
+On the Ubuntu computer that runs the Media Production background service, run the installer again:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/camelkazembe1-stack/media-production/main/configure-youtube.sh -o /tmp/configure-youtube.sh && bash /tmp/configure-youtube.sh
+curl -fsSL https://raw.githubusercontent.com/camelkazembe1-stack/media-production/main/install-local.sh -o /tmp/install-media-production.sh && bash /tmp/install-media-production.sh
 ```
 
-Enter the client ID and client secret when prompted. The script stores them in `~/.config/media-production.env` with owner-only permissions and restarts the local service.
+The installer creates a private Python environment, installs Playwright and its Chromium browser, and configures the background service.
 
-## 3. Authorize the channel
+## Connect your channel
 
-Open the Media Production dashboard on the same computer and select **Connect YouTube**. Sign in to the Google account that owns the intended YouTube channel and approve the YouTube upload permission.
+1. Open the Media Production dashboard on the same computer.
+2. Click **Connect YouTube**.
+3. A Chromium browser window opens at your YouTube Studio channel.
+4. Sign in normally with the Google account that owns your channel. Complete any Google verification yourself.
+5. Leave the browser signed in, then return to Media Production.
 
-The service receives the OAuth callback on localhost, stores its refresh token in the private application data directory, and refreshes access tokens automatically. Never share the token file.
+The browser profile is stored privately at:
 
-## Notes
+`~/.local/share/media-production/youtube-studio-profile`
 
-- The local computer and Media Production service must be running and online at scheduled upload time.
-- The first upload uses YouTube's official resumable upload endpoint. Video data is streamed in chunks rather than loaded all at once.
-- YouTube API quota, channel eligibility, privacy settings, and Google's OAuth testing/verification rules still apply.
-- The YouTube adapter is implemented. Facebook, Instagram, and TikTok remain separate integrations and are not changed by this work.
+Do not share this profile; it contains your signed-in browser session.
+
+## Publishing
+
+When a video reaches its scheduled time, Media Production opens the saved YouTube Studio session in a background browser, uploads the video, fills in its title and description, and submits the publish flow. A delivery is marked successful only after Studio displays its publication confirmation.
+
+YouTube Studio can change its interface, require extra verification, or restrict automated browser activity. If the expected controls are unavailable, the item remains eligible for retry and the error is recorded. Keep the Ubuntu computer powered on and connected to the internet at scheduled upload times.
+
+## Important
+
+- No YouTube Data API is used by this integration.
+- No third-party publishing/automation service is used.
+- This is browser automation of YouTube Studio, not a special private YouTube installation.
+- Google sign-in and channel security checks remain under Google's control.
+- The existing `youtube_integration.py` OAuth/API module is retained in the repository for reference but is no longer imported by the publishing service.
+- Facebook, Instagram, and TikTok integrations are unchanged.
