@@ -61,7 +61,7 @@ def start_connect() -> dict:
         threading.Thread(target=_open_login_browser, name="youtube-studio-login", daemon=True).start()
     return {
         "started": True,
-        "message": "A browser window is opening. Sign in to the Google account that owns your channel, then leave YouTube Studio signed in.",
+        "message": "A browser window is opening. Sign in to the Google account that owns your channel, then close the browser window. Your signed-in session is saved privately.",
     }
 
 
