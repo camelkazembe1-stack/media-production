@@ -61,7 +61,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
-from youtube_integration import authorization_url, complete_callback, connection_status, publish_video
+from youtube_studio import connection_status, publish_video, start_connect
 
 APP = "Media Production"
 TZ_NAME = "Africa/Dar_es_Salaam"
@@ -394,49 +394,17 @@ class Handler(BaseHTTPRequestHandler):
         return bool(expected and supplied and __import__("hmac").compare_digest(expected, supplied))
 
     def do_GET(self) -> None:
-        if self.path == "/oauth/youtube/start":
+        if self.path in ("/oauth/youtube/start", "/youtube/connect"):
             try:
-                target = authorization_url()
-                self.send_response(302)
-                self.send_header("Location", target)
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-            except Exception as exc:
-                message = str(exc)
-                if "MEDIA_PRODUCTION_GOOGLE_CLIENT_ID" in message or "YouTube is not configured" in message:
-                    body = """<!doctype html><html lang="en"><meta charset="utf-8">
-                    <meta name="viewport" content="width=device-width,initial-scale=1">
-                    <title>Set up YouTube · Media Production</title>
-                    <body style="font:16px system-ui;max-width:680px;margin:8vh auto;padding:24px;color:#172033">
-                    <h1>Finish setting up YouTube</h1>
-                    <p>The Connect button is working, but this app does not yet have its own Google OAuth credentials.</p>
-                    <ol>
-                      <li>Create OAuth credentials for Media Production in your Google account's Google Cloud project.</li>
-                      <li>Set the application type to <b>Web application</b>.</li>
-                      <li>Add this exact redirect URI: <code>http://127.0.0.1:8080/oauth/youtube/callback</code>.</li>
-                      <li>On this computer, run the command below and enter the Client ID and Client Secret privately.</li>
-                    </ol>
-                    <pre style="white-space:pre-wrap;background:#f1f4f8;padding:14px;border-radius:8px">curl -fsSL https://raw.githubusercontent.com/camelkazembe1-stack/media-production/main/configure-youtube.sh -o /tmp/configure-youtube.sh && bash /tmp/configure-youtube.sh</pre>
-                    <p>After the service restarts, return to the dashboard and click <b>Connect YouTube</b> again. You will then choose the Gmail account that owns your channel.</p>
-                    <p><a href="https://console.cloud.google.com/">Open Google Cloud Console</a></p>
-                    </body></html>""".encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.send_header("Cache-Control", "no-store")
-                    self.end_headers()
-                    self.wfile.write(body)
-                else:
-                    self._json(503, {"error": message})
-            return
-        if self.path.startswith("/oauth/youtube/callback"):
-            from urllib.parse import urlsplit, parse_qs
-            params = parse_qs(urlsplit(self.path).query)
-            try:
-                message = complete_callback(params)
-                body = ("<!doctype html><meta charset=utf-8><title>YouTube connection</title>"
-                        "<h2>YouTube authorization complete</h2><p>" + message +
-                        "</p><p>You can close this tab and return to Media Production.</p>").encode()
+                result = start_connect()
+                body = ("<!doctype html><meta charset=utf-8><title>Connect YouTube · Media Production</title>"
+                        "<meta name=viewport content=\\"width=device-width,initial-scale=1\\">"
+                        "<main style=\\"font:16px system-ui;max-width:650px;margin:10vh auto;padding:24px\\">"
+                        "<h1>Connect your YouTube channel</h1><p>" + result["message"] + "</p>"
+                        "<ol><li>Sign in with the Google account that owns your YouTube channel.</li>"
+                        "<li>Choose your channel in YouTube Studio if prompted.</li>"
+                        "<li>Keep the browser profile signed in; return here when finished.</li></ol>"
+                        "<p>No YouTube Data API or third-party publishing service is used.</p></main>").encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
@@ -444,7 +412,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(body)
             except Exception as exc:
-                self._json(400, {"error": str(exc)})
+                self._json(503, {"error": str(exc)})
             return
         if self.path == "/api/youtube/status":
             return self._json(200, connection_status())
