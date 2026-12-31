@@ -29,6 +29,7 @@ command -v systemctl >/dev/null || { echo "systemd is required on this Ubuntu co
 
 mkdir -p "$APP_DIR" "$CONFIG_DIR" "$STATE_DIR" "$SERVICE_DIR" "$WATCH_DIR"
 curl -fsSL "$REPO_RAW/media_production.py" -o "$APP_DIR/media_production.py"
+curl -fsSL "$REPO_RAW/youtube_integration.py" -o "$APP_DIR/youtube_integration.py"
 
 TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 cat > "$ENV_FILE" <<EOF
