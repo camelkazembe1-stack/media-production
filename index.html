@@ -140,7 +140,7 @@
     <div class="notice" id="errorNotice" role="alert"></div>
     <section class="connect-panel" aria-label="YouTube connection">
       <div><strong>YouTube connection</strong><p id="youtubeState">Checking authorization…</p></div>
-      <a class="connect-button" id="youtubeConnect" href="http://127.0.0.1:8080/oauth/youtube/start">Connect YouTube</a>
+      <a class="connect-button" id="youtubeConnect" href="http://127.0.0.1:8080/youtube/connect">Connect YouTube</a>
     </section>
 
     <section aria-labelledby="overviewTitle">
@@ -314,11 +314,9 @@
         if (!response.ok) throw new Error('HTTP ' + response.status);
         const state = await response.json();
         byId('youtubeState').textContent = state.connected ?
-          ('Connected with Google account' + (state.google_email ? ' · ' + state.google_email : '') + ' · ready to publish directly to YouTube') :
-          (state.configured ? 'Choose the Gmail account that owns your YouTube channel' : 'Setup required · add this app’s Google OAuth credentials to the local service');
-        byId('youtubeConnect').textContent = state.connected ? 'Reconnect YouTube' :
-          (state.configured ? 'Connect YouTube' : 'Set up YouTube');
-        // Keep the action visible even before OAuth credentials are configured.
+          'YouTube Studio browser profile found · publishing session saved on this computer' :
+          (state.last_error ? 'Browser connection issue · ' + state.last_error : 'Not connected · click Connect YouTube to open YouTube Studio and sign in');
+        byId('youtubeConnect').textContent = state.connected ? 'Open YouTube Studio' : 'Connect YouTube';
         byId('youtubeConnect').style.display = 'inline-block';
       } catch (error) {
         byId('youtubeState').textContent = 'Local service unavailable · start the Media Production agent';
