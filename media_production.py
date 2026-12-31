@@ -398,8 +398,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 result = start_connect()
                 body = ("<!doctype html><meta charset=utf-8><title>Connect YouTube · Media Production</title>"
-                        "<meta name=viewport content=\\"width=device-width,initial-scale=1\\">"
-                        "<main style=\\"font:16px system-ui;max-width:650px;margin:10vh auto;padding:24px\\">"
+                        "<meta name=viewport content='width=device-width,initial-scale=1'>"
+                        "<main style='font:16px system-ui;max-width:650px;margin:10vh auto;padding:24px'>"
                         "<h1>Connect your YouTube channel</h1><p>" + result["message"] + "</p>"
                         "<ol><li>Sign in with the Google account that owns your YouTube channel.</li>"
                         "<li>Choose your channel in YouTube Studio if prompted.</li>"
