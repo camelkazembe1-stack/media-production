@@ -20,7 +20,7 @@ REDIRECT_URI = os.getenv("MEDIA_PRODUCTION_YOUTUBE_REDIRECT_URI", "http://127.0.
 AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
 UPLOAD_ENDPOINT = "https://www.googleapis.com/upload/youtube/v3/videos"
-SCOPE = "https://www.googleapis.com/auth/youtube.upload"
+SCOPE = "openid email https://www.googleapis.com/auth/youtube.upload"
 _pending: dict[str, str] = {}
 
 
@@ -44,7 +44,7 @@ def authorization_url() -> str:
         "response_type": "code",
         "scope": SCOPE,
         "access_type": "offline",
-        "prompt": "consent",
+        "prompt": "select_account consent",
         "state": state,
         "code_challenge": challenge,
         "code_challenge_method": "S256",
@@ -89,6 +89,13 @@ def complete_callback(params: dict) -> str:
     if not token.get("access_token"):
         raise RuntimeError("Google did not return an access token: " + json.dumps(token)[:1000])
     token["expires_at"] = int(time.time()) + int(token.get("expires_in", 3600))
+    # Capture the signed-in Google account so the dashboard identifies the Gmail used.
+    profile = _request(
+        "https://openidconnect.googleapis.com/v1/userinfo",
+        headers={"Authorization": "Bearer " + token["access_token"]},
+    )
+    token["google_email"] = profile.get("email", "")
+    token["google_email_verified"] = bool(profile.get("email_verified", False))
     if not token.get("refresh_token") and TOKEN_FILE.exists():
         old = json.loads(TOKEN_FILE.read_text())
         token["refresh_token"] = old.get("refresh_token")
@@ -109,7 +116,13 @@ def connection_status() -> dict:
             ))
         except (OSError, ValueError):
             connected = False
-    return {"connected": connected, "platform": "youtube",
+    google_email = ""
+    if connected:
+        try:
+            google_email = json.loads(TOKEN_FILE.read_text()).get("google_email", "")
+        except (OSError, ValueError):
+            pass
+    return {"connected": connected, "platform": "youtube", "google_email": google_email,
             "configured": bool(os.getenv("MEDIA_PRODUCTION_GOOGLE_CLIENT_ID") and os.getenv("MEDIA_PRODUCTION_GOOGLE_CLIENT_SECRET"))}
 
 
