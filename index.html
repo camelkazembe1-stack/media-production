@@ -313,8 +313,9 @@
         const response = await fetch(API_BASE + '/api/youtube/status', { cache:'no-store' });
         if (!response.ok) throw new Error('HTTP ' + response.status);
         const state = await response.json();
-        byId('youtubeState').textContent = state.connected ? 'Connected · ready to publish directly to YouTube' :
-          (state.configured ? 'Not connected · authorize your YouTube channel' : 'Setup required · add Google OAuth client credentials to the local service');
+        byId('youtubeState').textContent = state.connected ?
+          ('Connected with Google account' + (state.google_email ? ' · ' + state.google_email : '') + ' · ready to publish directly to YouTube') :
+          (state.configured ? 'Choose the Gmail account that owns your YouTube channel' : 'Setup required · add this app’s Google OAuth credentials to the local service');
         byId('youtubeConnect').textContent = state.connected ? 'Reconnect YouTube' : 'Connect YouTube';
         byId('youtubeConnect').style.display = state.configured ? 'inline-block' : 'none';
       } catch (error) {
