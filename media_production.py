@@ -72,10 +72,16 @@ IGNORE_EXISTING = {
     "mtwange taraka.mp4",
 }
 DESCRIPTION = "#Funny #Viral #Misemo #Mafumbo #Cheka #Elimu"
-DATA = Path(os.getenv("MEDIA_PRODUCTION_DATA", "./data")).resolve()
-STORAGE = DATA / "videos"
+# Private application-managed bucket. The default path is hidden from ordinary
+# media folders; set MEDIA_PRODUCTION_DATA to move it to another disk.
+DATA = Path(os.getenv(
+    "MEDIA_PRODUCTION_DATA",
+    str(Path.home() / ".local" / "share" / "media-production")
+)).expanduser().resolve()
+STORAGE = DATA / "bucket"
 DB_PATH = DATA / "media-production.sqlite3"
-MAX_UPLOAD = 2 * 1024 * 1024 * 1024
+STORAGE_CAPACITY_BYTES = 1024 * 1024 * 1024  # exactly 1 GiB
+MAX_UPLOAD = STORAGE_CAPACITY_BYTES
 
 
 def now_utc() -> str:
@@ -142,11 +148,35 @@ def next_slot(received: datetime) -> datetime:
             candidate += timedelta(days=1)
 
 
+def bucket_used_bytes() -> int:
+    """Count actual stored file bytes, excluding temporary upload fragments."""
+    if not STORAGE.exists():
+        return 0
+    return sum(p.stat().st_size for p in STORAGE.iterdir()
+               if p.is_file() and not p.name.startswith("."))
+
+
+def storage_info() -> dict:
+    used = bucket_used_bytes()
+    used = min(used, STORAGE_CAPACITY_BYTES)
+    with db_connect() as db:
+        count = db.execute("SELECT COUNT(*) FROM videos").fetchone()[0]
+    return {
+        "name": "Media Production Private Bucket",
+        "capacity_bytes": STORAGE_CAPACITY_BYTES,
+        "used_bytes": used,
+        "available_bytes": max(0, STORAGE_CAPACITY_BYTES - used),
+        "usage_percent": round(used * 100 / STORAGE_CAPACITY_BYTES, 2),
+        "video_count": count,
+        "storage_type": "local_private_application_storage",
+    }
+
+
 def register_video(filename: str, payload: bytes) -> dict:
     if not payload:
         raise ValueError("Empty upload")
-    if len(payload) > MAX_UPLOAD:
-        raise ValueError("Upload exceeds 2 GiB")
+    if len(payload) > STORAGE_CAPACITY_BYTES:
+        raise ValueError("Video exceeds the bucket's 1 GiB capacity")
     clean_name = Path(filename).name
     if not clean_name or clean_name.startswith("."):
         raise ValueError("Invalid filename")
@@ -154,19 +184,29 @@ def register_video(filename: str, payload: bytes) -> dict:
     received = datetime.now(timezone.utc)
     schedule = next_slot(received)
     video_id = str(uuid.uuid4())
-    suffix = Path(clean_name).suffix.lower()
-    target = STORAGE / f"{digest}{suffix}"
-    if not target.exists():
-        temp = STORAGE / f".{video_id}.part"
-        temp.write_bytes(payload)
-        if hashlib.sha256(temp.read_bytes()).hexdigest() != digest:
-            temp.unlink(missing_ok=True)
-            raise RuntimeError("Stored upload checksum verification failed")
-        temp.replace(target)
+    target = STORAGE / digest
+
+    # BEGIN IMMEDIATE serializes capacity checks across server processes.
     with db_connect() as db:
+        db.execute("BEGIN IMMEDIATE")
         existing = db.execute("SELECT id FROM videos WHERE sha256=?", (digest,)).fetchone()
         if existing:
-            return {"accepted": True, "duplicate": True, "video_id": existing["id"], "sha256": digest}
+            return {"accepted": True, "duplicate": True,
+                    "video_id": existing["id"], "sha256": digest}
+        used = bucket_used_bytes()
+        if used + len(payload) > STORAGE_CAPACITY_BYTES:
+            raise ValueError(
+                f"Storage bucket is full: {used} of {STORAGE_CAPACITY_BYTES} bytes used"
+            )
+        if not target.exists():
+            temp = STORAGE / f".{video_id}.part"
+            try:
+                temp.write_bytes(payload)
+                if hashlib.sha256(temp.read_bytes()).hexdigest() != digest:
+                    raise RuntimeError("Stored upload checksum verification failed")
+                temp.replace(target)
+            finally:
+                temp.unlink(missing_ok=True)
         db.execute(
             """INSERT INTO videos(id,filename,stored_path,sha256,size_bytes,received_at,
                scheduled_at,status,title,description) VALUES(?,?,?,?,?,?,?,'READY',?,?)""",
@@ -298,6 +338,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"status": "ok", "service": APP})
         if self.path == "/api/videos":
             return self._json(200, queue_rows())
+        if self.path == "/api/storage":
+            return self._json(200, storage_info())
         if self.path == "/":
             html = b"""<!doctype html><html><head><meta charset=utf-8><title>Media Production</title>
             <style>body{font:16px system-ui;max-width:1100px;margin:40px auto;padding:0 20px}
@@ -404,7 +446,7 @@ def watch_folder() -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=APP)
-    parser.add_argument("command", choices=("init", "server", "watch", "list", "scheduler"))
+    parser.add_argument("command", choices=("init", "server", "watch", "list", "storage", "scheduler"))
     args = parser.parse_args()
     if args.command == "init":
         initialize()
@@ -419,6 +461,9 @@ def main() -> None:
     elif args.command == "list":
         initialize()
         print(json.dumps(queue_rows(), indent=2, ensure_ascii=False))
+    elif args.command == "storage":
+        initialize()
+        print(json.dumps(storage_info(), indent=2, ensure_ascii=False))
     elif args.command == "scheduler":
         scheduler_loop()
 
