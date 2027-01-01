@@ -6,7 +6,9 @@ No third-party publishing service and no browser automation are used for uploads
 from __future__ import annotations
 
 import os
+import subprocess
 import threading
+import webbrowser
 from pathlib import Path
 
 from google.auth.transport.requests import Request
@@ -25,6 +27,21 @@ SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
 _lock = threading.RLock()
 _connecting = False
 _last_error = ""
+
+
+def _open_firefox(url: str, new: int = 0, autoraise: bool = True) -> bool:
+    """Open the OAuth URL with Firefox explicitly, not Python's default browser."""
+    browser = Path(os.getenv("MEDIA_PRODUCTION_FIREFOX", "/usr/bin/firefox")).expanduser()
+    if not browser.is_file():
+        raise FileNotFoundError(f"Firefox executable not found: {browser}")
+    subprocess.Popen(
+        [str(browser), "--new-tab", url],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return True
 
 
 def _save_credentials(credentials: Credentials) -> None:
@@ -65,23 +82,31 @@ def connection_status() -> dict:
 
 def _authorize() -> None:
     global _connecting, _last_error
+    original_browser_open = webbrowser.open
     try:
         if not CLIENT_FILE.is_file():
             raise FileNotFoundError(
                 f"OAuth client JSON not found at {CLIENT_FILE}. Copy your downloaded Desktop app JSON there."
             )
         flow = InstalledAppFlow.from_client_secrets_file(str(CLIENT_FILE), SCOPES)
-        credentials = flow.run_local_server(
-            host="localhost", port=0, open_browser=True,
-            authorization_prompt_message="Authorize Media Production to upload to your YouTube channel: {url}",
-            success_message="YouTube authorization completed. You can close this browser tab and return to Media Production.",
-            access_type="offline", prompt="consent",
-        )
+        # run_local_server normally delegates to Python's default browser.
+        # Temporarily route that one OAuth launch directly to Firefox.
+        webbrowser.open = _open_firefox
+        try:
+            credentials = flow.run_local_server(
+                host="localhost", port=0, open_browser=True,
+                authorization_prompt_message="Authorize Media Production to upload to your YouTube channel: {url}",
+                success_message="YouTube authorization completed. You can close this browser tab and return to Media Production.",
+                access_type="offline", prompt="consent",
+            )
+        finally:
+            webbrowser.open = original_browser_open
         _save_credentials(credentials)
         _last_error = ""
     except Exception as exc:
         _last_error = str(exc)
     finally:
+        webbrowser.open = original_browser_open
         _connecting = False
 
 
@@ -97,7 +122,7 @@ def start_connect() -> dict:
         threading.Thread(target=_authorize, name="youtube-oauth", daemon=True).start()
     return {
         "started": True,
-        "message": "Google authorization is opening. Sign in with the Google account that owns your YouTube channel and approve YouTube upload access. This is a one-time setup; scheduled uploads run without a browser.",
+        "message": "Google authorization is opening in Firefox. Sign in with the Google account that owns your YouTube channel and approve YouTube upload access. This is a one-time setup; scheduled uploads run without a browser.",
     }
 
 
