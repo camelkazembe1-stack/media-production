@@ -61,7 +61,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
-from youtube_studio import connection_status, publish_video, start_connect
+from youtube_api import connection_status, publish_video, start_connect
 
 APP = "Media Production"
 TZ_NAME = "Africa/Dar_es_Salaam"
@@ -403,8 +403,8 @@ class Handler(BaseHTTPRequestHandler):
                         "<h1>Connect your YouTube channel</h1><p>" + result["message"] + "</p>"
                         "<ol><li>Sign in with the Google account that owns your YouTube channel.</li>"
                         "<li>Choose your channel in YouTube Studio if prompted.</li>"
-                        "<li>After signing in, close the browser window so the session is saved; then return here.</li></ol>"
-                        "<p>No YouTube Data API or third-party publishing service is used.</p></main>").encode()
+                        "<li>After signing in, Approve YouTube upload access. This is a one-time authorization.</li></ol>"
+                        "<p>Scheduled uploads use the official YouTube Data API v3 directly. No browser is needed during publishing.</p></main>").encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
