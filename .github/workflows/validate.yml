@@ -15,7 +15,7 @@ jobs:
         with:
           python-version: "3.11"
       - name: Compile Python application
-        run: python -m py_compile media_production.py youtube_studio.py
+        run: python -m py_compile media_production.py youtube_api.py youtube_studio.py
       - name: Check shell script syntax
         run: |
           bash -n install-local.sh
