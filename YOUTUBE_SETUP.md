@@ -1,41 +1,51 @@
-# Connect YouTube Studio to Media Production
+# Connect YouTube Data API v3 to Media Production
 
-Media Production uses its own local browser automation to operate YouTube Studio. This connection does **not** use the YouTube Data API, Google OAuth client credentials, or a third-party publishing platform.
+Media Production uploads directly through Google's official YouTube Data API v3. It does not use YouTube Studio browser automation or a third-party publishing service.
 
-## Install the local browser
+## 1. Prepare the OAuth client
 
-On the Ubuntu computer that runs the Media Production background service, run the installer again:
+In the Google Cloud project where YouTube Data API v3 is enabled:
+
+1. Create an OAuth 2.0 client with application type **Desktop app**.
+2. Configure the OAuth consent screen as External if authorizing a personal Google account.
+3. Add the Google account that owns/manages the YouTube channel as a test user while the app is in Testing.
+4. Download the OAuth client JSON. Keep it private; never commit it to GitHub or paste its contents into chat.
+
+## 2. Install the local service
+
+Run the repository's `install-local.sh` installer. It installs the Google API client libraries and creates the private configuration directory.
+
+Copy the downloaded JSON to:
+
+`~/.config/media-production/youtube-client-secret.json`
+
+Protect it:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/camelkazembe1-stack/media-production/main/install-local.sh -o /tmp/install-media-production.sh && bash /tmp/install-media-production.sh
+chmod 600 ~/.config/media-production/youtube-client-secret.json
 ```
 
-The installer creates a private Python environment, installs Playwright and its Chromium browser, and configures the background service.
+The systemd service reads this path from `MEDIA_PRODUCTION_YOUTUBE_CLIENT_SECRETS`.
 
-## Connect your channel
+## 3. Authorize the channel once
 
-1. Open the Media Production dashboard on the same computer.
-2. Click **Connect YouTube**.
-3. A Chromium browser window opens at your YouTube Studio channel.
-4. Sign in normally with the Google account that owns your channel. Complete any Google verification yourself.
-5. Leave the browser signed in, then return to Media Production.
+Open the Media Production dashboard on the same Ubuntu computer and click **Connect YouTube**. A browser opens for Google's OAuth consent. Sign in with the Google account that owns/manages the target channel and approve YouTube upload access.
 
-The browser profile is stored privately at:
+The resulting refresh token is stored at:
 
-`~/.local/share/media-production/youtube-studio-profile`
+`~/.local/share/media-production/youtube-token.json`
 
-Do not share this profile; it contains your signed-in browser session.
+The token file is private (mode 0600). Do not share it or commit it.
 
-## Publishing
+## 4. Scheduled publishing
 
-When a video reaches its scheduled time, Media Production opens the saved YouTube Studio session in a background browser, uploads the video, fills in its title and description, and submits the publish flow. A delivery is marked successful only after Studio displays its publication confirmation.
+At the scheduled time, the local service uploads the video using a resumable YouTube Data API v3 upload and requests `privacyStatus=public`. Uploads run in the background; no browser window is needed after the one-time OAuth authorization. The local queue retains failed videos for retry.
 
-YouTube Studio can change its interface, require extra verification, or restrict automated browser activity. If the expected controls are unavailable, the item remains eligible for retry and the error is recorded. Keep the Ubuntu computer powered on and connected to the internet at scheduled upload times.
+A successful API response returns the YouTube video ID and URL in the delivery event log.
 
-## Important
+## Important notes
 
-- No YouTube Data API is used by this integration.
-- No third-party publishing/automation service is used.
-- This is browser automation of YouTube Studio, not a special private YouTube installation.
-- Google sign-in and channel security checks remain under Google's control.
-- Facebook, Instagram, and TikTok integrations are unchanged.
+- YouTube Data API v3 is an official Google API. Google Cloud OAuth setup is required.
+- OAuth apps in External / Testing may have refresh-token lifetime restrictions. If authorization expires, reconnect the channel or complete Google's publishing/verification requirements applicable to the project.
+- YouTube may apply API quota and channel eligibility restrictions. The code does not bypass those restrictions.
+- Never upload the OAuth JSON or token file to GitHub.
