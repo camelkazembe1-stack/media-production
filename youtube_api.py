@@ -110,6 +110,12 @@ def publish_video(video: dict) -> tuple[bool, str]:
         if not credentials:
             return False, "YouTube is not authorized. Use Connect YouTube to complete Google OAuth authorization."
         youtube = build("youtube", "v3", credentials=credentials, cache_discovery=False)
+        expected_channel = os.getenv("MEDIA_PRODUCTION_YOUTUBE_CHANNEL_ID", "UCaqSg_W8gBDt4mgKd3PLuSQ")
+        channel_response = youtube.channels().list(part="id", mine=True).execute()
+        channel_items = channel_response.get("items", [])
+        if not channel_items or channel_items[0].get("id") != expected_channel:
+            actual = channel_items[0].get("id") if channel_items else "no channel returned"
+            return False, f"Authorized YouTube channel mismatch. Expected {expected_channel}; received {actual}."
         title = str(video.get("title") or path.stem)[:100]
         description = str(video.get("description") or "")[:5000]
         request = youtube.videos().insert(
@@ -133,7 +139,17 @@ def publish_video(video: dict) -> tuple[bool, str]:
         video_id = response.get("id")
         if not video_id:
             return False, "YouTube API returned no video ID after upload."
-        return True, f"YouTube Data API v3 uploaded and set Public. Video ID: {video_id}; URL: https://youtu.be/{video_id}"
+        check = youtube.videos().list(part="snippet,status", id=video_id).execute()
+        uploaded = check.get("items", [])
+        if not uploaded:
+            return False, f"Upload returned video ID {video_id}, but the video was not found in the channel's uploaded videos."
+        actual_privacy = uploaded[0].get("status", {}).get("privacyStatus")
+        actual_channel = uploaded[0].get("snippet", {}).get("channelId")
+        if actual_channel != expected_channel:
+            return False, f"Video {video_id} exists but belongs to unexpected channel {actual_channel}."
+        if actual_privacy != "public":
+            return False, f"Video {video_id} uploaded but YouTube reports privacy status {actual_privacy}, not public."
+        return True, f"YouTube Data API v3 confirmed the video in the authorized channel as Public. Video ID: {video_id}; URL: https://youtu.be/{video_id}"
     except Exception as exc:
         global _last_error
         _last_error = str(exc)
