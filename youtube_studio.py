@@ -1,9 +1,11 @@
 """YouTube Studio browser integration; no YouTube Data API or third-party publisher."""
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
@@ -12,6 +14,7 @@ DATA = Path(os.getenv("MEDIA_PRODUCTION_DATA", str(Path.home() / ".local/share/m
 PROFILE = DATA / "youtube-studio-profile"
 CHANNEL_ID = os.getenv("MEDIA_PRODUCTION_YOUTUBE_CHANNEL_ID", "UCaqSg_W8gBDt4mgKd3PLuSQ")
 UPLOAD_URL = f"https://studio.youtube.com/channel/{CHANNEL_ID}/videos/upload"
+DIAGNOSTICS = DATA / "youtube-diagnostics"
 _lock = threading.RLock()
 _connecting = False
 _last_error = ""
@@ -65,6 +68,37 @@ def start_connect() -> dict:
     }
 
 
+
+def _capture_diagnostics(page, video_id: str, reason: str) -> str:
+    """Save local-only evidence when Studio's upload UI is not as expected."""
+    DIAGNOSTICS.mkdir(parents=True, exist_ok=True, mode=0o700)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    stem = f"{stamp}-{video_id}"
+    details = {
+        "reason": reason,
+        "url": page.url,
+        "title": page.title(),
+        "captured_at": datetime.now(timezone.utc).isoformat(),
+        "file_input_count": page.locator('input[type="file"]').count(),
+        "file_inputs": page.locator('input[type="file"]').evaluate_all(
+            "(els) => els.map(e => ({type:e.type,accept:e.accept,multiple:e.multiple,visible:!!(e.offsetWidth||e.offsetHeight||e.getClientRects().length)}))"
+        ),
+        "body_text": page.locator("body").inner_text(timeout=10000)[:12000],
+    }
+    try:
+        page.screenshot(path=str(DIAGNOSTICS / f"{stem}.png"), full_page=True)
+    except Exception as exc:
+        details["screenshot_error"] = str(exc)
+    try:
+        (DIAGNOSTICS / f"{stem}.html").write_text(page.content(), encoding="utf-8")
+    except Exception as exc:
+        details["html_error"] = str(exc)
+    (DIAGNOSTICS / f"{stem}.json").write_text(
+        json.dumps(details, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return str(DIAGNOSTICS / f"{stem}.json")
+
+
 def publish_video(video: dict) -> tuple[bool, str]:
     global _last_error
     path = Path(video.get("stored_path", ""))
@@ -78,7 +112,8 @@ def publish_video(video: dict) -> tuple[bool, str]:
     try:
         with sync_playwright() as playwright:
             context = playwright.chromium.launch_persistent_context(
-                str(PROFILE), headless=True, viewport={"width": 1440, "height": 960},
+                str(PROFILE), headless=os.getenv("MEDIA_PRODUCTION_YOUTUBE_HEADLESS", "0") == "1",
+                viewport={"width": 1440, "height": 960},
                 args=["--disable-blink-features=AutomationControlled"],
             )
             page = context.pages[0] if context.pages else context.new_page()
@@ -86,8 +121,16 @@ def publish_video(video: dict) -> tuple[bool, str]:
             page.wait_for_timeout(5000)
             if "accounts.google.com" in page.url or "signin" in page.url.lower():
                 raise RuntimeError("YouTube Studio sign-in has expired. Click Connect YouTube and sign in again.")
-            file_input = page.locator('input[type="file"]').first
-            file_input.set_input_files(str(path), timeout=60000)
+            # Studio may create its file input only after the upload dialog is opened.
+            file_inputs = page.locator('input[type="file"]')
+            if file_inputs.count() == 0:
+                select_files = page.get_by_role("button", name="Select files", exact=False)
+                if select_files.count():
+                    select_files.first.click(timeout=15000)
+                file_inputs.first.wait_for(state="attached", timeout=45000)
+            else:
+                file_inputs.first.wait_for(state="attached", timeout=45000)
+            file_inputs.first.set_input_files(str(path), timeout=60000)
             title = str(video.get("title") or path.stem)[:100]
             description = str(video.get("description") or "")[:5000]
             title_box = page.locator('textarea').first
@@ -112,10 +155,24 @@ def publish_video(video: dict) -> tuple[bool, str]:
             _last_error = ""
             return True, "YouTube Studio confirmed publication."
     except PlaywrightTimeoutError as exc:
-        _last_error = "YouTube Studio did not show the expected upload control or publication confirmation. " + str(exc)
+        reason = "YouTube Studio timed out while opening the upload interface or waiting for publication confirmation. " + str(exc)
+        diagnostic_path = ""
+        if "page" in locals():
+            try:
+                diagnostic_path = _capture_diagnostics(page, str(video.get("id", "unknown")), reason)
+            except Exception as diagnostic_error:
+                diagnostic_path = f"Diagnostic capture also failed: {diagnostic_error}"
+        _last_error = reason + (f" Diagnostics saved locally: {diagnostic_path}" if diagnostic_path else "")
         return False, _last_error
     except Exception as exc:
-        _last_error = str(exc)
+        reason = str(exc)
+        diagnostic_path = ""
+        if "page" in locals():
+            try:
+                diagnostic_path = _capture_diagnostics(page, str(video.get("id", "unknown")), reason)
+            except Exception as diagnostic_error:
+                diagnostic_path = f"Diagnostic capture also failed: {diagnostic_error}"
+        _last_error = reason + (f" Diagnostics saved locally: {diagnostic_path}" if diagnostic_path else "")
         return False, _last_error
     finally:
         if context is not None:
